@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Build the node images from the working copy, for a development panel to deploy.
+#
+# Nodes never build: a deploy pulls `nukevideo:node-dev` and `nukevideo-proxy:node-dev`, and when
+# the pull finds nothing it uses the image its host already has. So this puts the code as it is
+# right now onto a development node, then you redeploy the node from the panel:
+#
+#   bin/push-node-dev                    builds both images here: enough for a node on this machine
+#   bin/push-node-dev user@host [...]    also loads them into each host over SSH
+#   DOCKER_REGISTRY set                  pushes them to that registry too, for nodes that pull there
+#
+# The tag is `node-dev`, never `:dev`: that one is compose's own runtime-only image (target
+# `api-dev`, no application code in it).
+#
+# Runs on the host, not in a container: it needs the docker daemon and the checkout. Reads
+# DOCKER_REGISTRY from the environment, else from .env.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+REGISTRY="${DOCKER_REGISTRY:-$(grep -E '^DOCKER_REGISTRY=' .env 2>/dev/null | cut -d= -f2- | tr -d '"' || true)}"
+REGISTRY="${REGISTRY%/}"
+
+# Without a registry, the bare name the panel deploys then (NodeService::registry): Docker Hub's
+# official library, where nobody can publish a `nukevideo`, so a node's pull finds nothing and
+# falls back to the image loaded here. Never a user namespace like the releases' `chikenare/`.
+PREFIX="${REGISTRY:+${REGISTRY}/}"
+
+images=()
+for spec in "nukevideo api-prod" "nukevideo-proxy proxy-prod"; do
+    read -r name target <<< "$spec"
+    image="${PREFIX}${name}:node-dev"
+    echo "=== Building ${image} (target ${target}) ==="
+    docker build --target "$target" -t "$image" .
+    if [ -n "$REGISTRY" ]; then
+        echo "=== Pushing ${image} ==="
+        docker push "$image"
+    fi
+    images+=("$image")
+done
+
+# The same SSH a deploy uses, from this machine: the host's user must be able to run docker, or
+# sudo it without a password, as the deploy already requires.
+for host in "$@"; do
+    echo "=== Loading into ${host} ==="
+    docker save "${images[@]}" | gzip | ssh "$host" 'if docker info >/dev/null 2>&1; then docker load; else sudo -n docker load; fi'
+done
+
+echo "Done. Redeploy the node(s) from the panel to pick the new images up."

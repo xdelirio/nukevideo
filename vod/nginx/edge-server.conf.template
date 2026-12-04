@@ -1,0 +1,220 @@
+# The server viewers talk to: the token, CORS, the speed limit and the meter. Included by every
+# server that faces them — the plain-HTTP one, or one TLS server per CDN domain (servers.conf,
+# written by the API: App\Services\EdgeConfigService) — so a domain added later serves exactly
+# the same edge. Rendered by the entrypoint like nginx.conf.
+#
+# What it serves comes from the owner of the video on the fleet's ring (`edge_owners`, the `:8090`
+# server in nginx.conf), which may be this node or another: the cache that matters is the owner's.
+# This server keeps only a small one of its own, of what is hot here (`hot_cache`).
+
+# Whose X-Forwarded-For is believed: Cloudflare's, and the docker networks' only when a reverse
+# proxy of the host's own sits in front (the entrypoint decides, see realip.conf there).
+include /usr/local/nginx/conf/realip.conf;
+
+# The token the request arrived with, frozen before the access phase: `strip_token` below
+# rewrites both $args and $request_uri once the token validates, so a lazily evaluated
+# variable (a `map`, `$arg_…` read at log time) sees nothing exactly when the request was
+# legitimate. `set` runs in the rewrite phase, ahead of that. Empty here so the log line
+# can name it on the locations that never validate anything (assets, healthz).
+set $link_token "";
+
+#access_log /dev/stdout main;
+# Buffered, because a write per request is a syscall per segment, and one that stalls the
+# worker whenever the log driver falls behind. 4k and no more: stdout is a pipe shared by
+# every worker, and only a write up to PIPE_BUF is atomic, so a larger buffer could
+# interleave lines from two workers and cost Vector both. A crash loses a second of lines.
+#
+# Only what was actually delivered ($billable). The line books its bytes to the video named
+# in the PATH, and the path is the one thing a request needs no token to choose: a refused
+# request (403), a missing object (404), a limit hit (429) each have a body of a hundred-odd
+# bytes, which used to be booked as streaming on whichever video the URL named — anyone
+# could add requests, bytes and their own address to another tenant's figures, or grow the
+# usage table one made-up ULID at a time.
+access_log /dev/stdout bandwidth buffer=4k flush=1s if=$billable;
+
+# Delivery only reads. The hop below signs whatever it forwards with the bucket's
+# credentials, method included, so any other method would reach S3 as an authorised request.
+# At server level so that no location, present or future, can leave it out.
+if ($request_method !~ ^(GET|HEAD|OPTIONS)$) {
+    return 405;
+}
+
+# At server level so no location can forget it, preflights included: a refused page gets a
+# 403 with no CORS headers, which its player reports as a network error. The liveness probe
+# carries no Origin and passes.
+if ($origin_refused) {
+    return 403;
+}
+
+include /usr/local/nginx/conf/healthz.conf;
+
+# Thumbnails and storyboards are served unsigned so a listing page can point <img> straight
+# here and both the browser and this cache can keep them: a signed URL changes on every
+# render, which defeats the browser cache entirely. What they give up is the ACL, so the
+# only thing gating them is the 26-character ULID — acceptable for the images, never for
+# anything else.
+#
+# This works because `akamai_token_validate` is declared inside `location /` below rather
+# than at server level: a sibling location does not inherit it. Moving it back up here
+# silently re-locks these, and moving it down further silently unlocks everything.
+location ~ "^/[0-9A-Za-z]{26}/assets/" {
+    # `return` runs in the rewrite phase, before token validation: a bodyless 204 without a
+    # token is the point, a preflight never carries one. nginx inherits add_header from
+    # the enclosing level only when a block declares none, so the block is spelled out.
+    if ($request_method = OPTIONS) {
+        add_header Access-Control-Allow-Origin "*";
+        add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS";
+        add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type";
+        add_header Access-Control-Max-Age 86400;
+        add_header Content-Length 0;
+        add_header Content-Type text/plain;
+        return 204;
+    }
+
+    # The owner caches it for 30 days (the `:8090` server in nginx.conf); this node keeps a
+    # copy only once it is hot here. The rate limit on misses is the owner's hop to the bucket, keyed on
+    # the viewer's address, which travels in this header.
+    include /usr/local/nginx/conf/hot-cache.conf;
+    proxy_set_header X-Edge-Asset-Client $remote_addr;
+    add_header Cache-Control $asset_cache_control always;
+    add_header X-Cache-Status $cache_status always;
+    # CORS is answered here, not by the bucket: the upstream's Access-Control-* headers are
+    # dropped so one cached copy serves every embedding origin, and `*` is safe because
+    # no credentials are involved and a refused origin never gets here ($origin_refused).
+    proxy_hide_header Access-Control-Allow-Origin;
+    proxy_hide_header Access-Control-Allow-Methods;
+    proxy_hide_header Access-Control-Allow-Headers;
+    proxy_hide_header Access-Control-Expose-Headers;
+    add_header Access-Control-Allow-Origin "*" always;
+    add_header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges" always;
+
+    include /usr/local/nginx/conf/to-owner.conf;
+}
+
+# Downloads never touch the cache. They are whole masters, fetched once, and nginx drops
+# the client's Range when proxy_cache is on — so a cached download location turned every
+# resume into a full re-fetch of a multi-GB file, stored as one cache object. Without
+# buffering to disk (proxy_max_temp_file_size 0) the upstream read is paced by the client
+# and nothing is spooled onto the OS disk.
+location ~ "^/[0-9A-Za-z]{26}/download/" {
+    # `return` runs in the rewrite phase, before token validation: a bodyless 204 without a
+    # token is the point, a preflight never carries one. nginx inherits add_header from
+    # the enclosing level only when a block declares none, so the block is spelled out.
+    if ($request_method = OPTIONS) {
+        add_header Access-Control-Allow-Origin "*";
+        add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS";
+        add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type";
+        add_header Access-Control-Max-Age 86400;
+        add_header Content-Length 0;
+        add_header Content-Type text/plain;
+        return 204;
+    }
+
+    set $link_token $arg_${VOD_TOKEN_NAME};
+    akamai_token_validate $arg_${VOD_TOKEN_NAME};
+    akamai_token_validate_key ${VOD_TOKEN_SECRET};
+    akamai_token_validate_strip_token ${VOD_TOKEN_NAME};
+
+    proxy_buffering on;
+    proxy_buffers 16 64k;
+    proxy_max_temp_file_size 0;
+
+    # Per request, so a download manager opening four ranged connections gets four times
+    # it; the upstream read is paced by the client either way (no temp file, above).
+    limit_rate $link_limit;
+
+    proxy_set_header X-Edge-Asset-Client "";
+
+    add_header X-Cache-Status "OFF" always;
+    # A download is meant to land on disk, not in a player tab. The panel lives on another
+    # origin, and browsers ignore the anchor's `download` attribute cross-origin, so only
+    # this header makes them save the file. No filename: the browser falls back to the last
+    # path segment, which is the stored name (ULID plus extension) — unique and safe.
+    add_header Content-Disposition "attachment" always;
+    # CORS is answered here, not by the bucket: the upstream's Access-Control-* headers are
+    # dropped so one cached copy serves every embedding origin, and `*` is safe because
+    # no credentials are involved and a refused origin never gets here ($origin_refused).
+    proxy_hide_header Access-Control-Allow-Origin;
+    proxy_hide_header Access-Control-Allow-Methods;
+    proxy_hide_header Access-Control-Allow-Headers;
+    proxy_hide_header Access-Control-Expose-Headers;
+    add_header Access-Control-Allow-Origin "*" always;
+    add_header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges, Content-Disposition" always;
+
+    proxy_pass http://edge_origin;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+}
+
+location / {
+    # `return` runs in the rewrite phase, before token validation: a bodyless 204 without a
+    # token is the point, a preflight never carries one. nginx inherits add_header from
+    # the enclosing level only when a block declares none, so the block is spelled out.
+    if ($request_method = OPTIONS) {
+        add_header Access-Control-Allow-Origin "*";
+        add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS";
+        add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type";
+        add_header Access-Control-Max-Age 86400;
+        add_header Content-Length 0;
+        add_header Content-Type text/plain;
+        return 204;
+    }
+
+    set $link_token $arg_${VOD_TOKEN_NAME};
+    akamai_token_validate $arg_${VOD_TOKEN_NAME};
+    akamai_token_validate_key ${VOD_TOKEN_SECRET};
+    akamai_token_validate_strip_token ${VOD_TOKEN_NAME};
+
+    # The manifest's segment URLs are rewritten to carry the SAME token the manifest was
+    # requested with, not one this edge generates. The token is what ties every request of
+    # a playback session back to the link the API minted — and to the tracking id it was
+    # minted for — so a per-manifest token from a `secure_token_akamai` block would leave
+    # the segments, which are almost all the bytes, unattributable. The minted token already
+    # authorizes them: its ACL is the manifest's directory, and when the panel binds links
+    # to the viewer's IP the validator holds every segment to that `ip` field as well. The
+    # cost is that segments expire with the link rather than on a window of their own.
+    # `secure_token` takes any string with variables; it only appends what it is given.
+    secure_token "${VOD_TOKEN_NAME}=$link_token";
+    secure_token_types application/dash+xml application/vnd.apple.mpegurl application/x-mpegurl;
+    secure_token_avoid_cookies on;
+    # Browser caching only — Cache-Control/Expires — and not how long a link is valid, which
+    # is the token's `exp`. Segments never change, so a player may keep them for good. A
+    # rewritten manifest carries the token in its URL, so a copy kept past the token's
+    # expiry is never reused by a newer link, which has a URL of its own.
+    secure_token_expires_time 100d;
+    secure_token_query_token_expires_time 1h;
+
+    # Applies to the segments because they carry the manifest's token (above), so a capped
+    # link caps the whole session. It paces what this edge sends, cache hit or miss alike.
+    limit_rate $link_limit;
+
+    # Segments come from the video's owner on the ring, which caches them for the fleet;
+    # manifests too, which this node never keeps (`hot-cache.conf`): a master manifest is
+    # built per set of options and lives 30 seconds, and only the owner knows either.
+    include /usr/local/nginx/conf/hot-cache.conf;
+    # A miss is written to the hot cache as it arrives; 4 KB buffers made that thousands of
+    # small writes for one segment.
+    proxy_buffer_size 64k;
+    proxy_buffers 16 64k;
+    # Who to count a master manifest's miss against on the owner's hop to the API.
+    proxy_set_header X-Edge-Asset-Client $manifest_client;
+
+    add_header X-Cache-Status $cache_status always;
+    # CORS is answered here, not by the bucket: the upstream's Access-Control-* headers are
+    # dropped so one cached copy serves every embedding origin, and `*` is safe because
+    # no credentials are involved and a refused origin never gets here ($origin_refused).
+    proxy_hide_header Access-Control-Allow-Origin;
+    proxy_hide_header Access-Control-Allow-Methods;
+    proxy_hide_header Access-Control-Allow-Headers;
+    proxy_hide_header Access-Control-Expose-Headers;
+    add_header Access-Control-Allow-Origin "*" always;
+    add_header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges" always;
+
+    # The link's token, for the API to read the options key out of — on the owner, which is
+    # where a master manifest is built and cached. It was stripped from the query above, so
+    # this header is the only way it travels on. Sent on every request because
+    # `proxy_set_header` cannot be conditional; the bucket hop drops it.
+    proxy_set_header X-Link-Token $link_token;
+
+    include /usr/local/nginx/conf/to-owner.conf;
+}

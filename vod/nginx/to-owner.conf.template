@@ -1,0 +1,23 @@
+# The hop to the video's owner on the ring (`edge_owners`): the `:8090` server of whichever proxy
+# the hash of the video's ULID names, over the private network — this one included.
+#
+# The peer key is what that server checks: the port is published on the private address alone,
+# and the key keeps anything else on that network from reading the bucket through it.
+proxy_pass http://edge_owners;
+proxy_http_version 1.1;
+proxy_set_header Connection "";
+proxy_set_header X-Edge-Peer "${EDGE_PEER_KEY}";
+
+# An owner that does not answer hands the request to the next proxy on the ring, which fetches
+# from the bucket itself: one cold miss instead of a failed segment. Short to connect, because a
+# peer on the same network answers in a millisecond or not at all. Only before anything was sent
+# to the viewer, which is the only time nginx retries anyway.
+proxy_connect_timeout 2s;
+proxy_next_upstream error timeout;
+proxy_next_upstream_tries 3;
+
+# The owner's report for this node's access log (see $cache_status and $origin_bytes), and nothing
+# a viewer needs.
+proxy_hide_header X-Edge-Cache;
+proxy_hide_header X-Edge-Node;
+proxy_hide_header X-Edge-Origin-Bytes;

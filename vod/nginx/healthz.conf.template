@@ -1,0 +1,10 @@
+# The liveness probe (`nodes:probe` on the API host), on every listener a probe may reach.
+# Unsigned like the assets, and answered with a header only this nginx sets: a 200 from a host's
+# reverse proxy, Cloudflare or a stray default vhost is not the edge being up, and the probe
+# requires the header.
+location = /healthz {
+    access_log off;
+    add_header Cache-Control "no-store" always;
+    add_header X-NukeVideo-Edge "${NODE_ID}" always;
+    return 204;
+}

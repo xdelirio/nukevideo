@@ -1,0 +1,220 @@
+services:
+  # Routes every *.nukevideo.localhost name of the stack by the labels below; those names resolve
+  # to this machine with no /etc/hosts entry. The dashboard is on http://localhost:8080.
+  traefik:
+    image: traefik:v3.6.25
+    restart: unless-stopped
+    command:
+      - --api.insecure=true
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+    ports:
+      - 80:80
+      - 8080:8080
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  # One-shot, on every `up`: what a fresh checkout needs before the app can boot. The checkout is
+  # mounted over the image's /var/www/html, so its vendor/ is the checkout's own and has to be
+  # installed here; APP_KEY is generated only while .env has none, and the migrations run. Each
+  # step is a no-op when there is nothing to do, and the API, Horizon and the scheduler start once
+  # it has finished (they used to crash on a fresh checkout and need a second `up`).
+  nukevideo-init:
+    image: ${DOCKER_REGISTRY:-chikenare}/nukevideo:dev
+    restart: "no"
+    volumes:
+      - ./:/var/www/html
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        composer install --no-interaction --no-progress
+        grep -qE '^APP_KEY=.+' .env || php artisan key:generate --force
+        php artisan migrate --force
+
+  nukevideo:
+    build:
+      context: .
+      target: api-dev
+    image: ${DOCKER_REGISTRY:-chikenare}/nukevideo:dev
+    labels:
+      - "traefik.enable=true"
+      # Same origin as the panel, like the release image: Laravel's own paths come here and
+      # everything else goes to Vite (nukevideo-front). The longer rule is what gives this router
+      # priority over the panel's plain Host rule.
+      - "traefik.http.routers.nukevideo.rule=Host(`nukevideo.localhost`) && (PathPrefix(`/api`) || PathPrefix(`/horizon`) || PathPrefix(`/telescope`) || PathPrefix(`/broadcasting`) || PathPrefix(`/storage`) || Path(`/up`))"
+      - "traefik.http.services.nukevideo.loadbalancer.server.port=8080"
+    volumes:
+      - ./:/var/www/html
+    depends_on:
+      nukevideo-init:
+        condition: service_completed_successfully
+      rustfs:
+        condition: service_started
+    ports:
+      - 8089:8080
+  nukevideo-schedule:
+    image: ${DOCKER_REGISTRY:-chikenare}/nukevideo:dev
+    command: ["php", "/var/www/html/artisan", "schedule:work"]
+    stop_signal: SIGTERM
+    healthcheck:
+      test: ["CMD", "healthcheck-schedule"]
+      start_period: 10s
+    volumes:
+      - ".:/var/www/html"
+    depends_on:
+      nukevideo-init:
+        condition: service_completed_successfully
+      rustfs:
+        condition: service_started
+
+  nukevideo-horizon:
+    image: ${DOCKER_REGISTRY:-chikenare}/nukevideo:dev
+    command: ["php", "/var/www/html/artisan", "horizon"]
+    stop_signal: SIGTERM
+    healthcheck:
+      test: ["CMD", "healthcheck-horizon"]
+      start_period: 10s
+    depends_on:
+      nukevideo-init:
+        condition: service_completed_successfully
+      rustfs:
+        condition: service_started
+    volumes:
+      - ".:/var/www/html"
+  nukevideo-front:
+    image: ${DOCKER_REGISTRY:-chikenare}/nukevideo-front:dev
+    build:
+      context: .
+      target: front-dev
+    volumes:
+     - ./front:/app
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.nukevideo-app.rule=Host(`nukevideo.localhost`)"
+      - "traefik.http.services.nukevideo-app.loadbalancer.server.port=5173"
+  nukevideo-docs:
+    image: chikenare/nukevideo-docs:dev
+    build:
+      context: .
+      target: docs
+    volumes:
+      - ./docs:/app
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.nukevideo-docs.rule=Host(`docs.nukevideo.localhost`)"
+      - "traefik.http.services.nukevideo-docs.loadbalancer.server.port=5173"
+  db:
+    image: mariadb:11
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: ${DB_DATABASE}
+      MARIADB_USER: ${DB_USERNAME}
+      MARIADB_ROOT_PASSWORD: ${DB_PASSWORD}
+      MARIADB_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - mariadb-data:/var/lib/mysql
+    ports:
+      - ${DB_PORT-3306}:3306
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      start_period: 10s
+      interval: 10s
+      timeout: 5s
+      retries: 3
+  adminer:
+    image: adminer
+    restart: always
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.adminer.rule=Host(`adminer.nukevideo.localhost`)"
+      - "traefik.http.services.adminer.loadbalancer.server.port=8080"
+    environment:
+      ADMINER_DESIGN: filamentish
+
+  rustfs:
+    image: rustfs/rustfs:1.0.0-beta.8
+    restart: unless-stopped
+    volumes:
+      - rustfs-data:/data
+    labels:
+      - "traefik.enable=true"
+
+      - "traefik.http.routers.rustfs-9000.rule=Host(`s3-data.nukevideo.localhost`)"
+      - "traefik.http.services.rustfs-9000.loadbalancer.server.port=9000"
+      - "traefik.http.routers.rustfs-9000.service=rustfs-9000"
+
+      - "traefik.http.routers.rustfs-9001.rule=Host(`s3-ui.nukevideo.localhost`)"
+      - "traefik.http.services.rustfs-9001.loadbalancer.server.port=9001"
+      - "traefik.http.routers.rustfs-9001.service=rustfs-9001"
+    ports:
+      - ${AWS_PORT-9000}:9000
+  # One-shot: creates the bucket and sets the CORS the browser's uploads need. Both steps are
+  # idempotent, so it runs on each `up` and leaves a configured bucket as it was. No notification:
+  # the API learns an upload finished when it completes it, or from its sweep.
+  rustfs-init:
+    image: rustfs/rc:v0.1.38
+    restart: "no"
+    depends_on:
+      rustfs:
+        condition: service_started
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      BUCKET: ${AWS_BUCKET:-}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        rc alias set local http://rustfs:9000 "$$AWS_ACCESS_KEY_ID" "$$AWS_SECRET_ACCESS_KEY" > /dev/null
+        tries=0
+        until rc bucket list local > /dev/null 2>&1; do
+          tries=$$((tries + 1))
+          if [ "$$tries" -ge 30 ]; then
+            echo "RustFS did not accept AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY from .env" >&2
+            exit 1
+          fi
+          sleep 2
+        done
+        rc bucket create --ignore-existing "local/$$BUCKET" > /dev/null
+        echo '{"rules":[{"allowedOrigins":["*"],"allowedMethods":["GET","PUT","POST","DELETE","HEAD"],"allowedHeaders":["*"],"exposeHeaders":["ETag"]}]}' \
+          | rc bucket cors set "local/$$BUCKET" - > /dev/null
+        echo "Bucket $$BUCKET is ready, with CORS for uploads"
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+    ports:
+      - ${REDIS_PORT-6379}:6379
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+  redisinsight:
+    image: redis/redisinsight:latest
+    volumes:
+      - redisinsight:/data
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.nukevideo-redis.rule=Host(`redis.nukevideo.localhost`)"
+      - "traefik.http.services.nukevideo-redis.loadbalancer.server.port=5540"
+
+# Named `traefik`, which resources/deploy/proxy.sh attaches a node's edge to when it is deployed on
+# this same machine behind this Traefik. Compose creates it when missing, and reuses an existing one.
+networks:
+  default:
+    name: traefik
+
+volumes:
+  mariadb-data:
+  rustfs-data:
+  redis-data:
+  redisinsight:
