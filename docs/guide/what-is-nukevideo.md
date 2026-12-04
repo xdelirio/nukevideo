@@ -44,11 +44,11 @@ Track bandwidth consumption and per-video usage through built-in analytics, and 
 ## How It Works
 
 ```
-Upload → S3 → Webhook → Encode (chunked) → Package (CMAF) → S3 → Deliver
+Upload → S3 → Complete → Encode (chunked) → Package (CMAF) → S3 → Deliver
 ```
 
 1. A video file is uploaded straight to S3 via multipart upload (Uppy in the browser, each part signed by the API).
-2. A webhook notifies NukeVideo that a new file is ready.
+2. When the multipart upload is completed, the API creates the video and queues it for processing. There is no bucket notification: an upload whose completion never reached the API (a single PUT, a dropped response) is picked up by a sweep of the bucket within a minute.
 3. Worker nodes probe the source (per-title VMAF), split it into chunks, and encode them in parallel.
 4. shaka-packager builds static CMAF (shared HLS + DASH segments, plus subtitles) and the result is synced to S3.
 5. Content is delivered via self-hosted proxy nodes, gated by token-based access control.
