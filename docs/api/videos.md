@@ -1,6 +1,6 @@
 # Videos
 
-Manage video resources. Videos are created automatically when a file is uploaded via S3 and the webhook is triggered.
+Manage video resources. Videos are created automatically: the API creates one as soon as a multipart upload to S3 is completed, and a sweep of the bucket picks up, within a minute, any upload whose completion never reached the API.
 
 ## List Videos
 
