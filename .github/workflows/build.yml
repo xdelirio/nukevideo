@@ -62,6 +62,10 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}
+          # The same version the merge job tags the image with (1.0.0, not the ref name v1.0.0):
+          # it is baked in as APP_VERSION, which the panel's version check matches as a release
+          # and node deploys pull as a tag.
+          tags: type=semver,pattern={{version}}
 
       - name: Build and push by digest
         id: build

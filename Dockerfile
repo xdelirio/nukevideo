@@ -160,8 +160,6 @@ RUN pnpm run build-only
 # --- API build ---
 FROM php-base AS api-build
 
-ARG APP_VERSION=dev
-
 USER root
 
 WORKDIR /var/www/html
@@ -185,8 +183,6 @@ RUN rm -rf front
 COPY --from=front-build --chown=www-data:www-data /app/dist/ public/
 RUN mkdir -p resources/panel && mv public/index.html resources/panel/index.html
 
-ENV APP_VERSION=${APP_VERSION}
-
 RUN mkdir -p bootstrap/cache \
     storage/framework/sessions \
     storage/framework/views \
@@ -209,6 +205,12 @@ COPY docker/entrypoint.d/99-laravel-autorun.sh /etc/entrypoint.d/99-laravel-auto
 
 USER www-data
 
+# Set here, in the stage that ships, not in api-build: only files cross a COPY --from, so an ENV
+# set there never reached the image. Every release ran as `dev`: the panel showed that, and a node
+# deploy asked Docker Hub for a `dev` tag that does not exist (NodeService::resolveImage). Last in
+# the stage, so a new version rebuilds nothing but this layer.
+ARG APP_VERSION=dev
+ENV APP_VERSION=${APP_VERSION}
 
 FROM alpine:3.20 AS proxy-builder
 
