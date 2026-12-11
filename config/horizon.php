@@ -77,7 +77,7 @@ $heavyWorker = [
 // (source download/probe/segment, thumbnail, cleanup). Runs on every
 // worker but a CHUNKS_ONLY one, so it always has a consumer, independent of which hardware queues exist in the fleet.
 // Its size is how many videos a node prepares at once, and preparing (download, per-title probes)
-// is most of a video's time on the node: keep it in step with the API's VIDEOS_PER_NODE.
+// is most of a video's time on the node: keep it in step with NodeSettings::$videos_per_node.
 $orchestrationProcesses = max(1, (int) env('ORCHESTRATION_WORKER_PROCESSES', 5));
 $orchestrationWorker = [
     'connection' => 'redis',

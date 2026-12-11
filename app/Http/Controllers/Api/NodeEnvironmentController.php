@@ -21,6 +21,9 @@ class NodeEnvironmentController extends Controller
         if (! $data->chunkStoreAddress instanceof Optional) {
             $settings->chunk_store_address = $data->chunkStoreAddress ?? '';
         }
+        if (! $data->videosPerNode instanceof Optional) {
+            $settings->videos_per_node = $data->videosPerNode;
+        }
         $settings->save();
 
         return $this->respond($settings);
@@ -29,7 +32,11 @@ class NodeEnvironmentController extends Controller
     private function respond(NodeSettings $settings): JsonResponse
     {
         return response()->json([
-            'data' => ['environment' => $settings->environment, 'chunkStoreAddress' => $settings->chunk_store_address],
+            'data' => [
+                'environment' => $settings->environment,
+                'chunkStoreAddress' => $settings->chunk_store_address,
+                'videosPerNode' => $settings->videos_per_node,
+            ],
         ]);
     }
 }

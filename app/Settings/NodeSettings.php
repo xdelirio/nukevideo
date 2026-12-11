@@ -19,7 +19,20 @@ class NodeSettings extends Settings
      */
     public string $chunk_store_address;
 
+    /**
+     * Videos each active worker node of a hardware family adds to what `videos:dispatch` may hold
+     * in flight (`1 + videos_per_node * active_nodes`). Read on every dispatch tick, so changing it
+     * in the panel takes effect within seconds without redeploying workers.
+     */
+    public int $videos_per_node;
+
     public const CHUNK_STORE_DEFAULT_PORT = 9000;
+
+    public const DEFAULT_VIDEOS_PER_NODE = 2;
+
+    public const MIN_VIDEOS_PER_NODE = 1;
+
+    public const MAX_VIDEOS_PER_NODE = 50;
 
     /**
      * The chunk store's host and port, or null while none is set. The port is optional because
