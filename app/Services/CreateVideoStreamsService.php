@@ -934,20 +934,48 @@ class CreateVideoStreamsService
         return $this->isSideways($stream) ? [$height, $width] : [$width, $height];
     }
 
+    /** Column ceiling on `videos.aspect_ratio` (`VARCHAR(32)`). */
+    private const MAX_ASPECT_RATIO_LENGTH = 32;
+
     /**
      * The aspect ratio to advertise for the source. ffprobe's own `display_aspect_ratio` already
      * folds in a non-square sample aspect, so it is preferred — but it is blind to the display
      * matrix, so a turned frame gets the ratio computed from its display dimensions instead.
+     * Missing, degenerate (`0:1`, `N/A`), or oversized container values fall back to the display
+     * dimensions as well so malformed metadata can never truncate against the column.
      */
     private function sourceAspectRatio(FFStream $stream): string
     {
         [$width, $height] = $this->displayDimensions($stream);
 
-        if ($this->isSideways($stream)) {
-            return $this->calculateAspectRatio($width, $height);
+        if (! $this->isSideways($stream)) {
+            $dar = $this->normalizeAspectRatio($stream->get('display_aspect_ratio'));
+
+            if ($dar !== null) {
+                return $dar;
+            }
         }
 
-        return $stream->get('display_aspect_ratio', $this->calculateAspectRatio($width, $height));
+        return $this->calculateAspectRatio($width, $height);
+    }
+
+    /** Reduce a positive `W:H` ratio that fits the column; null for anything missing, zero, or oversized. */
+    private function normalizeAspectRatio(mixed $raw): ?string
+    {
+        if (! is_string($raw) || ! preg_match('/^(\d+):(\d+)$/', trim($raw), $matches)) {
+            return null;
+        }
+
+        $w = filter_var($matches[1], FILTER_VALIDATE_INT);
+        $h = filter_var($matches[2], FILTER_VALIDATE_INT);
+
+        if ($w === false || $h === false || $w <= 0 || $h <= 0) {
+            return null;
+        }
+
+        $ratio = $this->calculateAspectRatio($w, $h);
+
+        return strlen($ratio) <= self::MAX_ASPECT_RATIO_LENGTH ? $ratio : null;
     }
 
     /** Whether the display matrix turns the coded frame a quarter turn (either direction). */
@@ -970,12 +998,16 @@ class CreateVideoStreamsService
 
     private function calculateAspectRatio(int $width, int $height): string
     {
+        if ($width <= 0 || $height <= 0) {
+            return '';
+        }
+
         $a = $width;
         $b = $height;
         while ($b !== 0) {
             [$a, $b] = [$b, $a % $b];
         }
 
-        return $width / $a.':'.$height / $a;
+        return intdiv($width, $a).':'.intdiv($height, $a);
     }
 }
