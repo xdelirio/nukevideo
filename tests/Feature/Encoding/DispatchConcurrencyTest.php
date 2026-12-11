@@ -14,6 +14,7 @@ use App\Models\Project;
 use App\Models\Template;
 use App\Models\User;
 use App\Models\Video;
+use App\Settings\NodeSettings;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Queue;
 
@@ -23,7 +24,7 @@ beforeEach(function () {
     Queue::fake();
 
     // The arithmetic below reads easiest at two per node; the default is pinned on its own.
-    config(['nuke.video.videos_per_node' => 2]);
+    NodeSettings::fake(['videos_per_node' => 2]);
 
     Node::create(['name' => 'cpu-01', 'ip_address' => '10.0.0.20', 'type' => 'worker']);
 
@@ -70,13 +71,23 @@ it('dispatches two videos per node of the family, plus one', function () {
         ->and(Video::where('status', VideoStatus::PENDING->value)->count())->toBe(2);
 });
 
-it('admits five per node unless the API host says otherwise', function () {
-    // What a host with no VIDEOS_PER_NODE gets: one CPU node, so six in flight.
-    config(['nuke.video.videos_per_node' => (require config_path('nuke.php'))['video']['videos_per_node']]);
+it('admits two per node by default', function () {
+    // What a fresh install gets from the settings migration: one CPU node, so three in flight.
+    NodeSettings::fake(['videos_per_node' => NodeSettings::DEFAULT_VIDEOS_PER_NODE]);
+    collect(range(1, 5))->each(fn () => ($this->makeVideo)());
+
+    $this->artisan('videos:dispatch')->assertSuccessful();
+
+    Queue::assertPushed(PrepareVideoJob::class, 3);
+});
+
+it('picks up a new videos_per_node setting on the next dispatch tick', function () {
+    app(NodeSettings::class)->fill(['videos_per_node' => 5])->save();
     collect(range(1, 8))->each(fn () => ($this->makeVideo)());
 
     $this->artisan('videos:dispatch')->assertSuccessful();
 
+    // One CPU node at five per node, plus one: six in flight.
     Queue::assertPushed(PrepareVideoJob::class, 6);
 });
 

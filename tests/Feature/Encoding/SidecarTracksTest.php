@@ -9,6 +9,7 @@
  * are a job of their own that reads only its track's copy.
  */
 
+use App\Exceptions\EncodeInterruptedException;
 use App\Jobs\EncodeSidecarTracksJob;
 use App\Jobs\PrepareVideoJob;
 use App\Models\Project;
@@ -17,6 +18,7 @@ use App\Services\EncodeCommandBuilder;
 use App\Services\VideoService;
 use Illuminate\Bus\UniqueLock;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Process\Exceptions\ProcessTimedOutException;
 use Illuminate\Process\PendingProcess;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
@@ -26,6 +28,8 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Symfony\Component\Process\Exception\ProcessTimedOutException as SymfonyTimeout;
+use Symfony\Component\Process\Process as SymfonyProcess;
 
 uses(RefreshDatabase::class);
 
@@ -191,6 +195,62 @@ describe('a pass', function () {
         expect(ranFfmpeg()->first())->toContain('original.mkv')->toContain('-map 0:3 ');
     });
 
+    it('falls back to the source when reading the tracks copy fails', function () {
+        $video = tracksVideo();
+        $tracksPath = $video->tracksMirrorPath(['0:5']);
+
+        Process::fake(function (PendingProcess $process) use ($tracksPath) {
+            $command = is_array($process->command) ? implode(' ', $process->command) : $process->command;
+
+            if (str_contains($command, $tracksPath)) {
+                return Process::result(errorOutput: 'Error opening input: End of file', exitCode: 1);
+            }
+
+            preg_match_all('/"([^"]+\.vtt)"/', $command, $outputs, PREG_SET_ORDER);
+            foreach ($outputs as [, $path]) {
+                @mkdir(dirname($path), 0755, true);
+                file_put_contents($path, "WEBVTT\n");
+            }
+
+            return Process::result();
+        });
+
+        passJob($video, 'subtitle')->handle();
+
+        $commands = ranFfmpeg();
+
+        expect($commands)->toHaveCount(2)
+            ->and($commands[0])->toContain($tracksPath)->toContain('-map 0:0 ')
+            ->and($commands[1])->toContain('original.mkv')->toContain('-map 0:5 ')->not->toContain('-copyts')
+            ->and(Storage::disk('chunks')->exists($video->streams()->where('type', 'subtitle')->first()->stagingPath()))->toBeTrue();
+    });
+
+    it('does not fall back to the source when killed by a worker shutdown signal', function () {
+        $video = tracksVideo();
+
+        Process::fake(fn () => Process::result(errorOutput: 'Exiting normally, received signal 15.', exitCode: 255));
+
+        expect(fn () => passJob($video, 'subtitle')->handle())->toThrow(EncodeInterruptedException::class);
+        expect(ranFfmpeg())->toHaveCount(1);
+    });
+
+    it('does not fall back to the source when the pass times out', function () {
+        $video = tracksVideo();
+        $calls = 0;
+
+        Process::fake(function () use (&$calls) {
+            $calls++;
+
+            throw new ProcessTimedOutException(
+                new SymfonyTimeout(new SymfonyProcess(['ffmpeg']), SymfonyTimeout::TYPE_GENERAL),
+                Process::result(),
+            );
+        });
+
+        expect(fn () => passJob($video, 'subtitle')->handle())->toThrow(ProcessTimedOutException::class);
+        expect($calls)->toBe(1);
+    });
+
     it('locks per pass, so the passes of one video run side by side', function () {
         $video = tracksVideo();
 
@@ -310,6 +370,33 @@ describe('preparation', function () {
         });
         expect(Queue::pushed(EncodeSidecarTracksJob::class)->every(fn ($job) => $job->tracksPath !== null))->toBeTrue();
     });
+
+    it('skips staging an unreadable copy and leaves only that pass on the source', function () {
+        Queue::fake();
+        $video = tracksVideo();
+        $subCopy = $video->tracksMirrorPath(['0:5']);
+
+        Process::fake(function (PendingProcess $process) use ($subCopy) {
+            if (is_array($process->command) && $process->command[0] === 'ffprobe' && str_ends_with(end($process->command), $subCopy)) {
+                return Process::result(errorOutput: 'End of file', exitCode: 1);
+            }
+
+            return Process::result();
+        });
+
+        dispatchPasses($video);
+
+        // The broken copy is never uploaded to the mirror; the healthy audio copies still are.
+        Process::assertDidntRun(fn (PendingProcess $p) => is_array($p->command) && $p->command[0] === 's5cmd' && str_contains(implode(' ', $p->command), $subCopy));
+        Process::assertRanTimes(fn (PendingProcess $p) => is_array($p->command) && $p->command[0] === 's5cmd', 2);
+
+        $pushed = Queue::pushed(EncodeSidecarTracksJob::class)->keyBy('pass');
+
+        expect($pushed[audioPass($video, 0)]->tracksPath)->toBe($video->tracksMirrorPath(['0:1']))
+            ->and($pushed[audioPass($video, 2)]->tracksPath)->toBe($video->tracksMirrorPath(['0:3']))
+            ->and($pushed['subtitle']->tracksPath)->toBeNull()
+            ->and($pushed['subtitle']->trackMap)->toBe([]);
+    });
 });
 
 it('times every track from the copy exactly as from the source', function () {
@@ -341,6 +428,32 @@ it('times every track from the copy exactly as from the source', function () {
 
         expect($probe("{$dir}/from-copy.mp4"))->toBe($probe("{$dir}/from-source.mp4"))
             ->and((float) explode(',', $probe("{$dir}/from-copy.mp4"))[0])->toBeGreaterThan(0.4);
+    } finally {
+        File::deleteDirectory($dir);
+    }
+});
+
+it('rejects a clusterless Matroska copy muxed from a cue-less subtitle track', function () {
+    $dir = sys_get_temp_dir().'/nukevideo-empty-sub-'.Str::random(8);
+    mkdir($dir);
+
+    try {
+        file_put_contents("{$dir}/empty.vtt", "WEBVTT\n\n");
+        file_put_contents("{$dir}/nonempty.vtt", "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n");
+
+        Process::timeout(120)->run(EncodeCommandBuilder::tracks("{$dir}/empty.vtt", [
+            "{$dir}/empty.mka" => ['0:0'],
+        ]))->throw();
+
+        Process::timeout(120)->run(EncodeCommandBuilder::tracks("{$dir}/nonempty.vtt", [
+            "{$dir}/nonempty.mka" => ['0:0'],
+        ]))->throw();
+
+        $job = new PrepareVideoJob(1, 'uploads/film.mkv');
+        $readable = fn (string $path) => (fn () => $this->isReadableTrackCopy($path, 'subtitle'))->call($job);
+
+        expect($readable("{$dir}/empty.mka"))->toBeFalse()
+            ->and($readable("{$dir}/nonempty.mka"))->toBeTrue();
     } finally {
         File::deleteDirectory($dir);
     }

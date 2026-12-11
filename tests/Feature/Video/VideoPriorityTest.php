@@ -16,6 +16,7 @@ use App\Models\User;
 use App\Models\Video;
 use App\Services\OnVideoUploadedService;
 use App\Services\UppyS3Service;
+use App\Settings\NodeSettings;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
@@ -27,7 +28,7 @@ beforeEach(function () {
     Queue::fake();
 
     // Three slots on one node keep the orderings below short; the default is pinned elsewhere.
-    config(['nuke.video.videos_per_node' => 2]);
+    NodeSettings::fake(['videos_per_node' => 2]);
 
     $this->user = User::factory()->create();
     $this->project = Project::factory()->for($this->user)->create();

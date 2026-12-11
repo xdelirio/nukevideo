@@ -532,6 +532,7 @@ env?: string | null,
 export type UpdateNodeEnvironmentData = {
 environment: string | null,
 chunkStoreAddress?: string | null,
+videosPerNode?: number,
 };
 }
 namespace Profile {

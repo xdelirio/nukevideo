@@ -41,8 +41,10 @@ const envLanguage = StreamLanguage.define({
 
 const dialogOpen = ref(false)
 const loading = ref(false)
+const saving = ref(false)
 const editorContainer = ref<HTMLDivElement>()
 const chunkStoreAddress = ref('')
+const videosPerNode = ref<number | string>(2)
 const errors = ref<Record<string, string[]>>({})
 let editorView: EditorView | null = null
 
@@ -83,6 +85,7 @@ const fetchEnvironment = async () => {
     const data = await NodeService.getEnvironment()
     text = data?.environment ?? ''
     chunkStoreAddress.value = data?.chunkStoreAddress ?? ''
+    videosPerNode.value = data?.videosPerNode ?? 2
     errors.value = {}
   } finally {
     loading.value = false
@@ -93,16 +96,21 @@ const fetchEnvironment = async () => {
 
 const handleSave = async () => {
   if (!editorView) return
-  loading.value = true
+  saving.value = true
+  errors.value = {}
   try {
     const text = editorView.state.doc.toString()
-    await NodeService.updateEnvironment({ environment: text, chunkStoreAddress: chunkStoreAddress.value || null })
+    await NodeService.updateEnvironment({
+      environment: text,
+      chunkStoreAddress: chunkStoreAddress.value || null,
+      videosPerNode: Number(videosPerNode.value),
+    })
     dialogOpen.value = false
   } catch (error) {
     if (error instanceof ValidationException) errors.value = error.errors
     else throw error
   } finally {
-    loading.value = false
+    saving.value = false
   }
 }
 
@@ -141,13 +149,23 @@ defineExpose({ show })
           <p v-if="errors.chunkStoreAddress" class="text-sm text-destructive">{{ errors.chunkStoreAddress[0] }}</p>
         </div>
 
+        <div class="grid gap-2">
+          <Label for="videos_per_node">Videos per node</Label>
+          <Input id="videos_per_node" v-model.number="videosPerNode" type="number" min="1" max="50" step="1" />
+          <p class="text-sm text-muted-foreground">
+            In-flight videos allowed per active worker of each hardware family (plus one). Takes effect on
+            the next dispatch tick; no worker redeploy needed.
+          </p>
+          <p v-if="errors.videosPerNode" class="text-sm text-destructive">{{ errors.videosPerNode[0] }}</p>
+        </div>
+
         <Label>Variables</Label>
         <div ref="editorContainer"
           class="flex-1 min-h-[300px] overflow-auto rounded-md border border-input bg-background" />
 
         <DialogFooter>
-          <Button :disabled="loading" @click="handleSave">
-            {{ loading ? 'Saving...' : 'Save' }}
+          <Button :disabled="saving" @click="handleSave">
+            {{ saving ? 'Saving...' : 'Save' }}
           </Button>
         </DialogFooter>
       </div>

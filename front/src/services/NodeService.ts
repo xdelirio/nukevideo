@@ -89,12 +89,12 @@ class NodeService {
         return res.data.checks
     }
 
-    async getEnvironment(): Promise<{ environment: string; chunkStoreAddress: string }> {
+    async getEnvironment(): Promise<{ environment: string; chunkStoreAddress: string; videosPerNode: number }> {
         const res = await this.api.get('/node-environment')
         return res.data.data
     }
 
-    async updateEnvironment(payload: App.Data.Node.UpdateNodeEnvironmentData): Promise<{ environment: string; chunkStoreAddress: string }> {
+    async updateEnvironment(payload: App.Data.Node.UpdateNodeEnvironmentData): Promise<{ environment: string; chunkStoreAddress: string; videosPerNode: number }> {
         const res = await this.api.patch('/node-environment', payload)
         return res.data.data
     }

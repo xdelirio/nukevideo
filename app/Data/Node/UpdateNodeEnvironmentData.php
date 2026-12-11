@@ -3,6 +3,7 @@
 namespace App\Data\Node;
 
 use App\Data\RequestData;
+use App\Settings\NodeSettings;
 use Spatie\LaravelData\Attributes\MapInputName;
 use Spatie\LaravelData\Mappers\CamelCaseMapper;
 use Spatie\LaravelData\Optional;
@@ -15,6 +16,9 @@ class UpdateNodeEnvironmentData extends RequestData
         /** The chunk store's private `host` or `host:port`; empty until a worker is named. */
         #[MapInputName(CamelCaseMapper::class)]
         public string|Optional|null $chunkStoreAddress,
+        /** Videos each active worker node adds to a hardware family's in-flight cap (`videos:dispatch`). */
+        #[MapInputName(CamelCaseMapper::class)]
+        public int|Optional $videosPerNode,
     ) {}
 
     public static function rules(): array
@@ -29,6 +33,11 @@ class UpdateNodeEnvironmentData extends RequestData
             'chunkStoreAddress' => [
                 'sometimes', 'nullable', 'string', 'max:255',
                 'regex:/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?$/i',
+            ],
+            'videosPerNode' => [
+                'sometimes', 'integer',
+                'min:'.NodeSettings::MIN_VIDEOS_PER_NODE,
+                'max:'.NodeSettings::MAX_VIDEOS_PER_NODE,
             ],
         ];
     }

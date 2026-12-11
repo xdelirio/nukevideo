@@ -19,6 +19,7 @@ use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Foundation\Bus\Dispatchable;
+use Illuminate\Process\Exceptions\ProcessTimedOutException;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Log;
@@ -143,14 +144,8 @@ class EncodeSidecarTracksJob implements ShouldBeUnique, ShouldQueue
         $fromTracks = $this->readsTracks($streams);
 
         try {
-            $sourceUrl = PrepareVideoJob::sourceUrl($fromTracks ? $this->tracksPath : $this->mirrorPath);
-
             foreach (self::passes($streams) as $pass) {
-                $command = $fromTracks
-                    ? EncodeCommandBuilder::build($pass->map(fn (Stream $s) => $this->inTracks($s)), $sourceUrl, $outputPaths, keepTimestamps: true)
-                    : EncodeCommandBuilder::build($pass, $sourceUrl, $outputPaths);
-
-                $this->runPass($video, $command, $startedAt);
+                $this->encodePass($video, $pass, $outputPaths, $fromTracks, $startedAt);
 
                 // Staged pass by pass, not all at the end. `$pending` in handle() reads the
                 // mirror, so a track that is already up there is work a retry never repeats —
@@ -166,6 +161,60 @@ class EncodeSidecarTracksJob implements ShouldBeUnique, ShouldQueue
             foreach ($outputPaths as $path) {
                 @unlink($path);
             }
+        }
+    }
+
+    /**
+     * Encode one pass, falling back from the tracks copy to the full source if the copy itself
+     * fails (e.g. a clusterless `.mka` staged before preparation validated copies, or a mux quirk
+     * the full container does not share). Worker-shutdown signals and timeouts are never swallowed.
+     *
+     * @param  Collection<int,Stream>  $pass
+     * @param  array<int,string>  $outputPaths
+     */
+    private function encodePass(Video $video, Collection $pass, array $outputPaths, bool $fromTracks, float $startedAt): void
+    {
+        if ($fromTracks) {
+            try {
+                $command = EncodeCommandBuilder::build(
+                    $pass->map(fn (Stream $s) => $this->inTracks($s)),
+                    PrepareVideoJob::sourceUrl($this->tracksPath),
+                    $outputPaths,
+                    keepTimestamps: true,
+                );
+
+                $this->runPass($video, $command, $startedAt);
+
+                return;
+            } catch (EncodeInterruptedException|ProcessTimedOutException $e) {
+                throw $e;
+            } catch (RuntimeException $e) {
+                Log::warning('Sidecar pass failed on tracks copy; falling back to source', [
+                    'video' => $this->videoId,
+                    'pass' => $this->pass,
+                    'tracks' => $this->tracksPath,
+                    'error' => mb_substr($e->getMessage(), 0, 500),
+                ]);
+
+                foreach ($pass as $stream) {
+                    @unlink($outputPaths[$stream->id]);
+                }
+            }
+        }
+
+        $command = EncodeCommandBuilder::build(
+            $pass,
+            PrepareVideoJob::sourceUrl($this->mirrorPath),
+            $outputPaths,
+        );
+
+        try {
+            $this->runPass($video, $command, $startedAt);
+        } catch (EncodeInterruptedException|ProcessTimedOutException $e) {
+            throw $e;
+        } catch (RuntimeException $e) {
+            Log::error('Sidecar ffmpeg failed', ['video' => $this->videoId, 'error' => $e->getMessage()]);
+            throw $e;
         }
     }
 
@@ -290,7 +339,6 @@ class EncodeSidecarTracksJob implements ShouldBeUnique, ShouldQueue
             throw EncodeInterruptedException::fromErrorOutput($process->errorOutput());
         }
 
-        Log::error('Sidecar ffmpeg failed', ['video' => $this->videoId, 'error' => $process->errorOutput()]);
         throw new RuntimeException($process->errorOutput());
     }
 

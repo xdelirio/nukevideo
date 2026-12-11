@@ -11,6 +11,7 @@ use App\Models\Node;
 use App\Models\Stream;
 use App\Models\Template;
 use App\Models\Video;
+use App\Settings\NodeSettings;
 use App\Support\NodeSampler;
 use App\Support\PrepClaim;
 use App\Support\PrimaryStore;
@@ -230,8 +231,8 @@ class DispatchPendingVideosCommand extends Command
     private array $limits = [];
 
     /**
-     * How many videos this hardware family may have in flight: `nuke.video.videos_per_node` per
-     * active node, plus one.
+     * How many videos this hardware family may have in flight: {@see NodeSettings::$videos_per_node}
+     * per active node, plus one.
      *
      * Scaled by the fleet rather than a fixed total, because a fixed number drifts the moment the
      * fleet changes — and it drifts silently, leaving nodes idle or the queue starved until
@@ -258,7 +259,7 @@ class DispatchPendingVideosCommand extends Command
      */
     private function limitFor(string $capacity): int
     {
-        $perNode = max(1, (int) config('nuke.video.videos_per_node'));
+        $perNode = max(NodeSettings::MIN_VIDEOS_PER_NODE, app(NodeSettings::class)->videos_per_node);
 
         return $this->limits[$capacity] ??= 1 + $perNode * Node::worker()->active()
             ->when(

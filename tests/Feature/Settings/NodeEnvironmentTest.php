@@ -52,3 +52,33 @@ it('takes an address, not a URL', function (string $host) {
     $this->patchJson('/api/node-environment', ['environment' => '', 'chunkStoreAddress' => $host])
         ->assertStatus(422);
 })->with(['http://10.0.0.20:9000', '10.0.0.20; rm -rf /', 'chunks internal', '10.0.0.20:99999', '10.0.0.20:']);
+
+it('shows and saves videos per node', function () {
+    $this->getJson('/api/node-environment')
+        ->assertOk()
+        ->assertJsonPath('data.videosPerNode', NodeSettings::DEFAULT_VIDEOS_PER_NODE);
+
+    $this->patchJson('/api/node-environment', ['environment' => '', 'videosPerNode' => 4])
+        ->assertOk()
+        ->assertJsonPath('data.videosPerNode', 4);
+
+    expect(app(NodeSettings::class)->videos_per_node)->toBe(4);
+
+    // Omitting it on a later save leaves the current value intact.
+    $this->patchJson('/api/node-environment', ['environment' => 'FOO=bar'])
+        ->assertOk()
+        ->assertJsonPath('data.videosPerNode', 4);
+});
+
+it('rejects out-of-range or non-integer videos per node', function (mixed $value) {
+    $this->patchJson('/api/node-environment', ['environment' => '', 'videosPerNode' => $value])
+        ->assertStatus(422)
+        ->assertJsonValidationErrors('videosPerNode');
+})->with([
+    'zero' => [0],
+    'negative' => [-1],
+    'above max' => [NodeSettings::MAX_VIDEOS_PER_NODE + 1],
+    'float' => [2.5],
+    'string' => ['two'],
+    'null' => [null],
+]);
