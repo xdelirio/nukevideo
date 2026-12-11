@@ -492,6 +492,7 @@ class PrepareVideoJob implements ShouldQueue
 
         $startedAt = microtime(true);
         $bytes = 0;
+        $uploaded = 0;
 
         try {
             $process = Process::timeout(self::TRACKS_TIMEOUT)->run(
@@ -509,9 +510,14 @@ class PrepareVideoJob implements ShouldQueue
             }
 
             foreach ($missing as $key => $local) {
+                if (! $this->isReadableTrackCopy($local, $key)) {
+                    continue;
+                }
+
                 $bytes += @filesize($local) ?: 0;
                 $this->s5cmdCopy('chunks', $local, $this->s3Uri('chunks', $video->tracksMirrorPath($copies[$key])), $video, self::TRACKS_TIMEOUT);
                 $staged[] = $key;
+                $uploaded++;
             }
         } catch (Throwable $e) {
             Log::warning('Tracks copy not staged; sidecar passes read the source', [
@@ -526,14 +532,47 @@ class PrepareVideoJob implements ShouldQueue
             }
         }
 
-        Log::info('Tracks staged', [
-            'video' => $this->videoId,
-            'copies' => count($missing),
-            'bytes' => $bytes,
-            's' => round(microtime(true) - $startedAt, 1),
-        ]);
+        if ($uploaded > 0) {
+            Log::info('Tracks staged', [
+                'video' => $this->videoId,
+                'copies' => $uploaded,
+                'bytes' => $bytes,
+                's' => round(microtime(true) - $startedAt, 1),
+            ]);
+        }
 
         return $staged;
+    }
+
+    /**
+     * Whether ffmpeg can actually open the copied Matroska file. When every track mapped into a
+     * copy holds zero packets (e.g. a Forced subtitle track with no cues and no `NUMBER_OF_FRAMES`
+     * tag to drop it at ingestion), the muxer still exits 0 and writes a header-only `.mka` with
+     * no Cluster — which ffmpeg's own Matroska demuxer then fails to open ("Error opening input:
+     * End of file"). Staging it would fail every sidecar pass that reads it; skipping it leaves
+     * that pass reading the source, where the picture and audio clusters keep the container open.
+     */
+    private function isReadableTrackCopy(string $localPath, string $copy): bool
+    {
+        try {
+            $probe = Process::timeout(60)->run(['ffprobe', '-v', 'error', $localPath]);
+
+            if ($probe->successful()) {
+                return true;
+            }
+
+            $error = mb_substr($probe->errorOutput(), 0, 500);
+        } catch (Throwable $e) {
+            $error = mb_substr($e->getMessage(), 0, 500);
+        }
+
+        Log::warning('Tracks copy is unreadable; pass reads the source', [
+            'video' => $this->videoId,
+            'copy' => $copy,
+            'error' => $error,
+        ]);
+
+        return false;
     }
 
     /** The object's size for a log line, or null when the store cannot say. Never decides anything. */
