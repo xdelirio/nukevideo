@@ -57,7 +57,41 @@ afterAll(function () {
 it('tells a hole in the source from a stretch that holds picture', function () {
     expect(MediaSource::packetsBetween(gappedSource(), 0, 15.05, 20.0))->toBe(0)
         ->and(MediaSource::packetsBetween(gappedSource(), 0, 2.0, 8.0))->toBeGreaterThan(100)
-        ->and(MediaSource::packetsBetween('/nonexistent.mkv', 0, 1.0, 2.0))->toBeNull();
+        ->and(MediaSource::packetsBetween('/nonexistent.mkv', 0, 1.0, 2.0))->toBeNull()
+        ->and(MediaSource::decodableFramesBetween(gappedSource(), 0, 15.05, 20.0))->toBe(0)
+        ->and(MediaSource::decodableFramesBetween(gappedSource(), 0, 2.0, 8.0))->toBeGreaterThan(100)
+        ->and(MediaSource::decodableFramesBetween('/nonexistent.mkv', 0, 1.0, 2.0))->toBeNull();
+});
+
+it('pads a tail hole all the way to EOF when no later frame arrives', function () {
+    // Picture stops at 2.04s while container/audio runs to 3.152s (mirrors a corrupt trailing GOP
+    // at EOF): `fps` alone stops at the last decoded frame; `tpad=stop_mode=clone` + `-t` fills it.
+    $eofSrc = GAP_DIR.'/eof_source.mkv';
+    @mkdir(GAP_DIR, 0o777, true);
+    Process::timeout(120)->run(sprintf(
+        'ffmpeg -hide_banner -v error -y -f lavfi -i testsrc2=s=320x180:r=24000/1001:d=2.04 '
+        .'-f lavfi -i sine=d=3.152 -c:v libx264 -preset ultrafast -c:a aac %s',
+        escapeshellarg($eofSrc),
+    ))->throw();
+
+    $stream = gapStream();
+    $short = GAP_DIR.'/eof_short.mp4';
+    Process::timeout(120)->run(EncodeCommandBuilder::build(new Collection([$stream]), $eofSrc, [$stream->id => $short], 0.0, 3.152))->throw();
+    expect(MediaDuration::truncated($short, 3.152))->not->toBeNull();
+
+    $timing = MediaSource::videoTiming($short);
+    $filled = GAP_DIR.'/eof_filled.mp4';
+    Process::timeout(120)->run(EncodeCommandBuilder::build(
+        new Collection([$stream]),
+        $eofSrc,
+        [$stream->id => $filled],
+        0.0,
+        3.152,
+        [...$timing, 'duration' => 3.152],
+    ))->throw();
+
+    expect(MediaDuration::truncated($filled, 3.152))->toBeNull()
+        ->and(MediaDuration::seconds($filled))->toBeGreaterThan(3.0);
 });
 
 it('fills the hole so the chunk keeps its length, and concatenates in step with its neighbours', function () {
@@ -73,7 +107,7 @@ it('fills the hole so the chunk keeps its length, and concatenates in step with 
     $timing = MediaSource::videoTiming($short);
     expect($timing)->toBe(['rate' => '24000/1001', 'timescale' => 24000]);
 
-    $chunks[] = encodeWindow(1, ...[...$windows[1], $timing]);
+    $chunks[] = encodeWindow(1, ...[...$windows[1], [...$timing, 'duration' => 10.01]]);
     expect(MediaDuration::truncated($chunks[1], 10.01))->toBeNull();
     $chunks[] = encodeWindow(2, ...$windows[2]);
 

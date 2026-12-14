@@ -27,6 +27,26 @@ class MediaDuration
         return $process->successful() && is_numeric($duration) ? (float) $duration : null;
     }
 
+    /**
+     * Whether a media file opened cleanly in ffprobe yet carries no positive duration — a trackless,
+     * header-only MP4 ffmpeg writes with exit 0 when a source audio track holds zero packets. False
+     * on probe failure so an unreadable file is never quietly dropped.
+     */
+    public static function isEmpty(string $path): bool
+    {
+        $process = Process::timeout(60)->run([
+            'ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', $path,
+        ]);
+
+        if (! $process->successful()) {
+            return false;
+        }
+
+        $duration = trim($process->output());
+
+        return ! is_numeric($duration) || (float) $duration <= 0.0;
+    }
+
     /** The output's duration when it falls short of `$expected`; null when it covers it or can't be probed. */
     public static function truncated(string $path, float $expected): ?float
     {

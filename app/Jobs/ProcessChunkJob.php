@@ -59,6 +59,12 @@ class ProcessChunkJob implements ShouldQueue
     /** Long enough for the memory peak that killed it to pass, short enough not to idle the slot. */
     private const OOM_RELEASE_DELAY = 30;
 
+    /**
+     * Seconds to seek before `$start` on the fallback encode when input `-ss` overshoots a
+     * Matroska keyframe boundary and skips the chunk's opening GOP.
+     */
+    private const SEEK_PREROLL = 2.0;
+
     public function __construct(
         public int $streamId,
         public string $mirrorPath,
@@ -160,7 +166,7 @@ class ProcessChunkJob implements ShouldQueue
      * read that dies mid-window still exits 0, and a chunk that stops short would concat into a
      * rendition shorter than the manifest declares.
      */
-    /** False when the gap-fill re-encode was OOM-killed and the job released itself. */
+    /** False when a fallback re-encode was OOM-killed and the job released itself. */
     private function assertWindowEncoded(Stream $stream, string $sourceUrl, string $localPath, Video $video, $outputs, float $windowDuration): bool
     {
         $short = MediaDuration::truncated($localPath, $windowDuration);
@@ -169,24 +175,62 @@ class ProcessChunkJob implements ShouldQueue
             return true;
         }
 
-        // A source that simply holds no picture there — a damaged rip, a few seconds with audio
-        // and no video — reads short on every attempt, on every node: it failed seven episodes,
-        // always the same chunk. Windows open on a keyframe, so such a hole only ever cuts the end
-        // of one. Re-encode it repeating the last frame across the hole, as a player shows a copy
-        // of the source; a short read over the network still fails and is retried.
-        // The fill keeps the short encode's own rate and timescale, so it concatenates with its
-        // neighbours ({@see ChunkTranscodeService::buildVideoArguments()}).
+        $tailFrames = $this->tailDecodableFrames($stream, $sourceUrl, $this->start + $short, $this->end);
+        $usedPreroll = false;
+
+        // Fast input `-ss` on Matroska can overshoot a keyframe by a fraction of a millisecond and
+        // skip the entire opening GOP until the next keyframe (dropping 1-2s off the start of the
+        // chunk while the tail still holds healthy picture). Seek slightly earlier and trim the
+        // pre-roll accurately on the output side before declaring the source read truncated.
+        if ($tailFrames !== null && $tailFrames > 0 && $this->start > 0.0) {
+            Log::warning('Chunk encoded short with picture still present at tail; retrying with seek pre-roll', [
+                'stream' => $this->streamId,
+                'chunk' => $this->chunkIndex,
+                'encoded' => round($short, 3),
+                'expected' => round($windowDuration, 3),
+            ]);
+
+            if (! $this->encode($stream, $sourceUrl, $localPath, $video, $outputs, $windowDuration, seekPreroll: self::SEEK_PREROLL)) {
+                return false;
+            }
+
+            $usedPreroll = true;
+            $short = MediaDuration::truncated($localPath, $windowDuration);
+
+            if ($short === null) {
+                return true;
+            }
+
+            $tailFrames = $this->tailDecodableFrames($stream, $sourceUrl, $this->start + $short, $this->end);
+        }
+
+        // A source that simply holds no decodable picture there — a damaged rip, a few seconds with
+        // audio and no video, or corrupt trailing NAL units — reads short on every attempt, on
+        // every node. Windows open on a keyframe, so such a hole only ever cuts the end of one.
+        // Re-encode it repeating the last frame across the hole (including up to EOF via tpad), as
+        // a player shows a copy of the source; a short read over the network still fails and is
+        // retried. The fill keeps the short encode's own rate and timescale, so it concatenates
+        // with its neighbours ({@see ChunkTranscodeService::buildVideoArguments()}).
         $timing = MediaSource::videoTiming($localPath);
 
-        if ($timing !== null && $this->sourceHoldsNoPicture($stream, $sourceUrl, $this->start + $short, $this->end)) {
-            Log::warning('Source has no picture at the end of this chunk; filling it with the last frame', [
+        if ($timing !== null && $tailFrames === 0) {
+            Log::warning('Source has no decodable picture at the end of this chunk; filling it with the last frame', [
                 'stream' => $this->streamId,
                 'chunk' => $this->chunkIndex,
                 'from' => round($this->start + $short, 3),
                 'to' => round($this->end, 3),
             ]);
 
-            if (! $this->encode($stream, $sourceUrl, $localPath, $video, $outputs, $windowDuration, $timing)) {
+            if (! $this->encode(
+                $stream,
+                $sourceUrl,
+                $localPath,
+                $video,
+                $outputs,
+                $windowDuration,
+                [...$timing, 'duration' => $windowDuration],
+                seekPreroll: $usedPreroll ? self::SEEK_PREROLL : 0.0,
+            )) {
                 return false;
             }
 
@@ -235,11 +279,11 @@ class ProcessChunkJob implements ShouldQueue
         }
     }
 
-    /** Whether the source has no video packet at all from where the chunk stopped to its end. */
-    private function sourceHoldsNoPicture(Stream $stream, string $sourceUrl, float $from, float $to): bool
+    /** How many decodable frames the source holds from where the chunk stopped to its end. */
+    private function tailDecodableFrames(Stream $stream, string $sourceUrl, float $from, float $to): ?int
     {
         // Past the last encoded frame, which starts up to a frame before the shortfall.
-        return MediaSource::packetsBetween($sourceUrl, $stream->meta['index'] ?? 'v:0', $from + 0.05, $to) === 0;
+        return MediaSource::decodableFramesBetween($sourceUrl, $stream->meta['index'] ?? 'v:0', $from + 0.05, $to);
     }
 
     /**
@@ -252,7 +296,7 @@ class ProcessChunkJob implements ShouldQueue
      *
      * @param  \Illuminate\Support\Collection<int,Output>  $outputs
      */
-    private function encode(Stream $stream, string $sourceUrl, string $localPath, Video $video, $outputs, float $windowDuration, ?array $gapFill = null): bool
+    private function encode(Stream $stream, string $sourceUrl, string $localPath, Video $video, $outputs, float $windowDuration, ?array $gapFill = null, float $seekPreroll = 0.0): bool
     {
         $command = EncodeCommandBuilder::build(
             new Collection([$stream]),
@@ -261,6 +305,7 @@ class ProcessChunkJob implements ShouldQueue
             $this->start,
             $this->end,
             $gapFill,
+            seekPreroll: $seekPreroll,
         );
 
         Log::debug($command);

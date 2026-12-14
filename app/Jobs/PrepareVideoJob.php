@@ -633,8 +633,11 @@ class PrepareVideoJob implements ShouldQueue
      */
     private function planWindows(Video $video, string $localPath, ChunkPlanner $planner): array
     {
+        // Include dts_time alongside pts_time: Matroska VC-1 remuxes carry pts_time=N/A on every
+        // packet while still marking keyframes on dts_time, and pts-only probing discarded them all
+        // and planned the entire film as one chunk that blew the per-chunk timeout.
         $command = ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
-            '-show_entries', 'packet=pts_time,flags', '-of', 'csv=p=0', $localPath];
+            '-show_entries', 'packet=pts_time,dts_time,flags', '-of', 'csv=p=0', $localPath];
 
         $process = Process::timeout($this->timeout)->run($command, function () use ($video) {
             $this->heartbeat($video);

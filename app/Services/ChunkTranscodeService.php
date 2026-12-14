@@ -349,7 +349,7 @@ class ChunkTranscodeService
      * timescale — the source's rounded `source_fps` gave 23.976 a 1/11988 timescale against their
      * 1/24000, and that window played at double speed. Software filter path only.
      */
-    public function buildVideoArguments(bool $windowed = false, ?array $gapFill = null): string
+    public function buildVideoArguments(bool $windowed = false, ?array $gapFill = null, bool $trimmed = false): string
     {
         // Copy fast-path: remux when the source already matches the target codec/size at or under the
         // target bitrate. Never for window-cut chunks — `-c:v copy` snaps back to the previous
@@ -393,6 +393,15 @@ class ChunkTranscodeService
                 }
 
                 $filter = 'fps='.$gapFill['rate'];
+
+                // When the missing/corrupt stretch runs all the way to EOF, `fps` alone stops at
+                // the last decoded frame because no later frame arrives to interpolate toward.
+                // Cloning the tail frame with tpad and capping with `-t` extends EOF gaps cleanly
+                // while leaving mid-file gaps untouched.
+                if (isset($gapFill['duration']) && (float) $gapFill['duration'] > 0.0) {
+                    $filter .= sprintf(',tpad=stop_mode=clone:stop_duration=%.6f', (float) $gapFill['duration']);
+                }
+
                 $scale = $scale ? "{$scale},{$filter}" : "-vf {$filter}";
             }
         }
@@ -412,6 +421,10 @@ class ChunkTranscodeService
 
         if ($gapFill !== null && ! ($accel && $this->hardwareDecodes())) {
             $args[] = '-video_track_timescale '.(int) $gapFill['timescale'];
+
+            if (! $trimmed && isset($gapFill['duration']) && (float) $gapFill['duration'] > 0.0) {
+                $args[] = sprintf('-t %.6f', (float) $gapFill['duration']);
+            }
         }
 
         $args[] = $this->keyframeGridArguments($params);

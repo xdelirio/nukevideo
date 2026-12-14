@@ -218,8 +218,37 @@ describe('windowsFromPackets', function () {
     it('falls back to the container duration when the probe reports no timestamps', function () {
         expect(planner()->windowsFromPackets("N/A,K__\nN/A,___\n", 300.0, 100))
             ->toBe([[0.0, 300.0]])
+            ->and(planner()->windowsFromPackets("N/A,N/A,K__\nN/A,N/A,___\n", 300.0, 100))
+            ->toBe([[0.0, 300.0]])
             ->and(planner()->windowsFromPackets('', 300.0, 100))
             ->toBe([[0.0, 300.0]]);
+    });
+
+    it('falls back to dts_time when pts_time is N/A on every packet (VC-1 Matroska remuxes)', function () {
+        // Production VC-1 BDREMUXes report pts_time=N/A on every packet while still marking
+        // keyframes on dts_time; ignoring dts_time planned a 2-hour film as a single chunk.
+        $probe = implode("\n", [
+            'N/A,0.000000,K__',
+            'N/A,0.042000,___',
+            'N/A,100.000000,K__',
+            'N/A,200.000000,K__',
+            'N/A,240.500000,___',
+        ])."\n";
+
+        expect(planner()->windowsFromPackets($probe, 300.0, 100))
+            ->toBe([[0.0, 100.0], [100.0, 200.0], [200.0, 241.0]]);
+    });
+
+    it('prefers pts_time over dts_time when both are present', function () {
+        $probe = implode("\n", [
+            '0.000000,0.000000,K__',
+            '100.083000,100.000000,K__',
+            '200.083000,200.000000,K__',
+            '240.500000,240.417000,___',
+        ])."\n";
+
+        expect(planner()->windowsFromPackets($probe, 300.0, 100))
+            ->toBe([[0.0, 100.083], [100.083, 200.083], [200.083, 241.0]]);
     });
 
     it('covers the picture with contiguous, non-empty windows', function () {

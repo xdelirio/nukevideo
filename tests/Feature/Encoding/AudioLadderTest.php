@@ -9,6 +9,8 @@ use App\Services\CreateVideoStreamsService;
 use FFMpeg\FFProbe\DataMapping\Stream as FFStream;
 use FFMpeg\FFProbe\DataMapping\StreamCollection;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Process\PendingProcess;
+use Illuminate\Support\Facades\Process;
 
 uses(RefreshDatabase::class);
 
@@ -187,5 +189,52 @@ describe('audio never outweighs its source track', function () {
         audioStreamsFor([['index' => 1, 'channels' => 1, 'codec_name' => 'ac3', 'bit_rate' => '96000', 'tags' => ['language' => 'jpn']]]);
 
         expect(Stream::where('type', 'audio')->first()->meta['source_bit_rate'])->toBe(96000);
+    });
+});
+
+describe('empty audio track filtering', function () {
+    it('skips audio tracks whose header reports zero frames', function () {
+        $streams = audioStreamsFor([
+            ['index' => 1, 'channels' => 2, 'tags' => ['language' => 'spa', 'title' => 'Español']],
+            ['index' => 2, 'channels' => 2, 'nb_frames' => '0', 'tags' => ['language' => 'kor', 'title' => 'Ghost 1']],
+            ['index' => 3, 'channels' => 2, 'tags' => ['language' => 'eng', 'title' => 'Ghost 2', 'NUMBER_OF_FRAMES' => '0']],
+        ]);
+
+        expect(collect($streams)->pluck('name')->all())->toBe(['Español']);
+    });
+
+    it('marks an audio track empty when the full packet probe succeeds with zero packets, but keeps it on probe error', function () {
+        Process::fake(function (PendingProcess $process) {
+            $cmd = is_array($process->command) ? implode(' ', $process->command) : $process->command;
+
+            if (str_contains($cmd, 'format=start_time')) {
+                return Process::result("0.000000\n");
+            }
+
+            // Track 2: healthy audio packets; Track 4: ghost track with 0 packets; Track 5: probe fails.
+            if (str_contains($cmd, '-select_streams 2')) {
+                return Process::result("7312.352000,7312.352000\n");
+            }
+
+            if (str_contains($cmd, '-select_streams 4')) {
+                return Process::result('');
+            }
+
+            return Process::result(errorOutput: 'io error', exitCode: 1);
+        });
+
+        $service = new CreateVideoStreamsService;
+        (function () {
+            $this->localPath = '/tmp/source.mkv';
+            $this->containerDuration = 7312.384;
+        })->call($service);
+
+        $end2 = (fn () => $this->trackEnd(2))->call($service);
+        $end4 = (fn () => $this->trackEnd(4))->call($service);
+        $end5 = (fn () => $this->trackEnd(5))->call($service);
+
+        expect($end2)->toBe(7312.352)
+            ->and($end4)->toBeFalse()
+            ->and($end5)->toBeNull();
     });
 });
