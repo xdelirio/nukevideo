@@ -150,6 +150,56 @@ class MediaSource
     }
 
     /**
+     * How many DECODABLE frames of `$track` the source yields with a presentation time in
+     * [$from, $to), counted from the file's start. Unlike {@see packetsBetween()}, this decodes the
+     * narrow interval so corrupt, undecodable packets (e.g. broken trailing H.264 NAL units) read
+     * as zero picture instead of tricking the truncation guard into retrying forever.
+     *
+     * Null when ffprobe fails or times out — never mistaking an unreachable store for missing
+     * picture.
+     */
+    public static function decodableFramesBetween(string $source, int|string $track, float $from, float $to): ?int
+    {
+        $reconnect = self::reconnectArguments($source);
+
+        try {
+            $probe = Process::timeout(60)->run([
+                'ffprobe', '-v', 'error', ...$reconnect, '-show_entries', 'format=start_time', '-of', 'csv=p=0', $source,
+            ]);
+            $offset = is_numeric(trim($probe->output())) ? (float) trim($probe->output()) : 0.0;
+
+            // `best_effort_timestamp_time` matches `pts_time` when present and falls back to
+            // decoded `dts_time` on streams like VC-1 in Matroska where every frame's `pts_time`
+            // is N/A — without it, a transient network drop on VC-1 would read as zero frames.
+            $result = Process::timeout(60)->run([
+                'ffprobe', '-v', 'error',
+                ...$reconnect,
+                '-select_streams', (string) $track,
+                '-read_intervals', sprintf('%.3f%%%.3f', max(0.0, $offset + $from - 1), $offset + $to + 1),
+                '-show_entries', 'frame=best_effort_timestamp_time',
+                '-of', 'csv=p=0',
+                $source,
+            ]);
+        } catch (ProcessTimedOutException) {
+            return null;
+        }
+
+        if (! $result->successful()) {
+            return null;
+        }
+
+        $count = 0;
+
+        foreach (explode("\n", trim($result->output())) as $pts) {
+            if (is_numeric($pts) && (float) $pts >= $offset + $from && (float) $pts < $offset + $to) {
+                $count++;
+            }
+        }
+
+        return $count;
+    }
+
+    /**
      * An encoded file's video frame rate (as a rational) and its timescale — what a re-encode of
      * the same chunk must match to concatenate with its neighbours. Null when it can't be read.
      *

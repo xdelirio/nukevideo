@@ -44,6 +44,9 @@ class CreateVideoStreamsService
     /** Where each audio track's packets stop, keyed by ffprobe stream index. */
     private array $trackEnds = [];
 
+    /** Audio stream indexes confirmed to hold zero packets in the source container. */
+    private array $emptyAudioTracks = [];
+
     private array $videoStreamCache = [];
 
     private array $audioStreamCache = [];
@@ -82,6 +85,7 @@ class CreateVideoStreamsService
         $this->localPath = $localPath;
         $this->containerDuration = (float) $mediaInfo['duration'];
         $this->trackEnds = [];
+        $this->emptyAudioTracks = [];
 
         $this->validateSourceVideo($streamCollection->videos()->first());
 
@@ -91,7 +95,20 @@ class CreateVideoStreamsService
             // Probed here, before the write transaction: the local source is only around during
             // this job, and one probe per track serves however many renditions reuse it.
             $index = (int) $audio->get('index');
-            $this->trackEnds[$index] = $this->trackEnd($index);
+
+            if ($this->isEmptyTrack($audio)) {
+                $this->emptyAudioTracks[$index] = true;
+
+                continue;
+            }
+
+            $end = $this->trackEnd($index);
+
+            if ($end === false) {
+                $this->emptyAudioTracks[$index] = true;
+            } else {
+                $this->trackEnds[$index] = $end;
+            }
         }
 
         DB::transaction(function () use ($video, $streamCollection, $outputs, $mediaInfo) {
@@ -417,6 +434,17 @@ class CreateVideoStreamsService
         $streamIds = [];
 
         foreach ($streamCollection->audios() as $stream) {
+            $index = (int) $stream->get('index');
+
+            if (! empty($this->emptyAudioTracks[$index]) || $this->isEmptyTrack($stream)) {
+                Log::info('Skipping empty audio stream', [
+                    'video' => $video->id,
+                    'index' => $index,
+                ]);
+
+                continue;
+            }
+
             $rungs = self::audioRungs(
                 $audioConfig,
                 max(1, (int) $stream->get('channels')),
@@ -579,7 +607,7 @@ class CreateVideoStreamsService
                 continue;
             }
 
-            if ($this->isEmptySubtitle($stream)) {
+            if ($this->isEmptyTrack($stream)) {
                 Log::info('Skipping empty subtitle stream', [
                     'video' => $video->id,
                     'index' => $stream->get('index'),
@@ -660,17 +688,26 @@ class CreateVideoStreamsService
      * Where THIS track's own packets stop. The container duration is the longest track, so an audio
      * pass measured against it reads as truncated whenever another track outlives it — and a source
      * read that dies mid-file exits 0, so that check is the only thing standing between a half-length
-     * audio track and the manifest. Null when the track can't be timed; the caller falls back.
+     * audio track and the manifest.
+     *
+     * Returns `float` when packets were found, `false` when the full-file probe succeeded with zero
+     * packets at all (a ghost track in the header whose trackless MP4 crashes shaka-packager), and
+     * `null` when the probe itself failed — never dropping a real track on a transient error.
      */
-    private function trackEnd(int $index): ?float
+    private function trackEnd(int $index): float|false|null
     {
         $tail = max(0.0, $this->containerDuration - self::TAIL_PROBE_SECONDS);
+        $end = $this->lastPacketTime($index, $tail);
 
-        // A track ending before the tail window reads as empty; only then pay for a full scan.
-        return $this->lastPacketTime($index, $tail) ?? ($tail > 0.0 ? $this->lastPacketTime($index, 0.0) : null);
+        if ($end !== false) {
+            return $end;
+        }
+
+        // A track ending before the tail window reads as empty there; only then pay for a full scan.
+        return $tail > 0.0 ? $this->lastPacketTime($index, 0.0) : false;
     }
 
-    private function lastPacketTime(int $index, float $from): ?float
+    private function lastPacketTime(int $index, float $from): float|false|null
     {
         // Packet times are the container's own, which need not start at zero — hours in, for a
         // transport stream captured off air — while `$from` and the end this returns are both
@@ -682,7 +719,7 @@ class CreateVideoStreamsService
         $result = Process::timeout(600)->run([
             'ffprobe', '-v', 'error',
             '-select_streams', (string) $index,
-            '-show_entries', 'packet=pts_time',
+            '-show_entries', 'packet=pts_time,dts_time',
             '-of', 'csv=p=0',
             // From this second to EOF, so the tail is read without walking the whole file.
             '-read_intervals', sprintf('%.3f%%', $this->sourceStartTime + $from),
@@ -696,13 +733,26 @@ class CreateVideoStreamsService
         }
 
         $end = 0.0;
+        $found = false;
 
         foreach (explode("\n", trim($result->output())) as $line) {
             $line = trim($line);
 
-            if (is_numeric($line)) {
-                $end = max($end, (float) $line - $this->sourceStartTime);
+            if ($line === '') {
+                continue;
             }
+
+            [$pts, $dts] = array_pad(explode(',', $line), 2, '');
+            $time = is_numeric($pts) ? $pts : (is_numeric($dts) ? $dts : null);
+
+            if ($time !== null) {
+                $found = true;
+                $end = max($end, (float) $time - $this->sourceStartTime);
+            }
+        }
+
+        if (! $found) {
+            return false;
         }
 
         return $end > 0.0 ? $end : null;
@@ -744,12 +794,13 @@ class CreateVideoStreamsService
     }
 
     /**
-     * A source subtitle track with no cues yields an empty (header-only) VTT that the packager
-     * rejects with PARSER_FAILURE, so drop it at ingestion. Detected from the cue count ffprobe
-     * exposes (MKV carries it as `NUMBER_OF_FRAMES` tags); when no count is available we keep the
-     * track rather than guess it away.
+     * A source audio or subtitle track with zero frames/cues yields an empty (header-only) file that
+     * shaka-packager rejects with PARSER_FAILURE, so drop it at ingestion. Detected from the frame
+     * count ffprobe exposes (MKV carries it as `NUMBER_OF_FRAMES` tags); when no count is available
+     * we keep the track rather than guess it away (audio tracks without counts are confirmed empty
+     * by {@see trackEnd()}).
      */
-    private function isEmptySubtitle(FFStream $stream): bool
+    private function isEmptyTrack(FFStream $stream): bool
     {
         $nbFrames = $stream->get('nb_frames');
 

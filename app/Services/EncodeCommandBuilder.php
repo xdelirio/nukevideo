@@ -22,10 +22,14 @@ class EncodeCommandBuilder
      *
      * `$keepTimestamps` is for a `$source` that is {@see tracks()}'s copy: see there.
      *
+     * `$seekPreroll` (seconds) seeks that far before `$start` on the input and trims the pre-roll
+     * accurately on the output (`-ss <preroll> -t <duration>`). Used as a fallback when a fast
+     * input `-ss` overshoots a Matroska keyframe boundary and skips the chunk's opening GOP.
+     *
      * @param  Collection<int,Stream>  $streams
      * @param  array<int,string>  $outputPaths  stream id → local output path
      */
-    public static function build(Collection $streams, string $source, array $outputPaths, ?float $start = null, ?float $end = null, ?array $gapFill = null, ?float $fitDuration = null, bool $keepTimestamps = false): string
+    public static function build(Collection $streams, string $source, array $outputPaths, ?float $start = null, ?float $end = null, ?array $gapFill = null, ?float $fitDuration = null, bool $keepTimestamps = false, float $seekPreroll = 0.0): string
     {
         $types = $streams->pluck('type')->unique();
 
@@ -36,14 +40,22 @@ class EncodeCommandBuilder
         }
 
         $windowed = $start !== null && $end !== null;
+        $preroll = ($windowed && $seekPreroll > 0.0 && $start > 0.0) ? min($start, $seekPreroll) : 0.0;
 
         // Microseconds, not tenths of a millisecond: window bounds are keyframe timestamps, and at
         // four decimals an MP4 source's 1/24000-style timebase rounds to the wrong side of a frame
         // often enough to matter — neighbouring chunks then both hold it, or neither does, and
         // every such join moves the picture a frame against the single-pass audio.
-        $seek = $windowed
-            ? sprintf('-ss %.6f -to %.6f ', $start, $end)
-            : '';
+        if ($windowed && $preroll > 0.0) {
+            $seek = sprintf('-ss %.6f ', $start - $preroll);
+            $outputTrim = sprintf('-ss %.6f -t %.6f ', $preroll, max(0.0, $end - $start));
+        } elseif ($windowed) {
+            $seek = sprintf('-ss %.6f -to %.6f ', $start, $end);
+            $outputTrim = '';
+        } else {
+            $seek = '';
+            $outputTrim = '';
+        }
 
         // Decode-side flags (hwaccel / thread cap) only apply to single-rendition video jobs;
         // sidecar passes mix audio+subtitle streams and always decode in software.
@@ -63,7 +75,7 @@ class EncodeCommandBuilder
             $path = $outputPaths[$stream->id];
 
             $parts[] = match ($stream->type) {
-                'video' => sprintf('-fps_mode passthrough %s -f %s "%s"', $svc->buildVideoArguments($windowed, $gapFill), $svc->outputFormat(), $path),
+                'video' => sprintf('%s-fps_mode passthrough %s -f %s "%s"', $outputTrim, $svc->buildVideoArguments($windowed, $gapFill, trimmed: $preroll > 0.0), $svc->outputFormat(), $path),
                 'audio' => sprintf('%s%s -movflags +faststart -f %s "%s"', $svc->buildAudioArguments(), self::fit($fitDuration), $svc->outputFormat(), $path),
                 'subtitle' => sprintf('-map %s -c:s webvtt -f %s "%s"', $svc->mapTarget(), $svc->outputFormat(), $path),
             };

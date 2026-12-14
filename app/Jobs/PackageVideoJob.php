@@ -16,6 +16,7 @@ use App\Services\CreateVideoStreamsService;
 use App\Services\PackagerCommandBuilder;
 use App\Services\StoryboardService;
 use App\Services\SubtitlePackager;
+use App\Support\MediaDuration;
 use App\Support\PrimaryStore;
 use App\Support\Scratch;
 use App\Support\WebVtt;
@@ -425,6 +426,17 @@ class PackageVideoJob implements ShouldBeUnique, ShouldQueue
                 throw new RuntimeException("Missing rendition input for packaging: {$local}");
             }
 
+            // A 0-packet audio track staged before ingest filtered them produces a header-only MP4
+            // (format=duration N/A) that makes shaka-packager fail the whole video with PARSER_FAILURE.
+            if ($stream->type === 'audio' && MediaDuration::isEmpty($local)) {
+                Log::warning('Skipping empty audio input before packaging', [
+                    'video' => $output->video_id,
+                    'stream' => $stream->id,
+                ]);
+
+                continue;
+            }
+
             $inputs[] = [
                 'path' => $local,
                 'type' => $stream->type,
@@ -510,8 +522,32 @@ class PackageVideoJob implements ShouldBeUnique, ShouldQueue
         );
 
         if (! $result->successful()) {
-            throw new RuntimeException("packager failed: {$result->errorOutput()}");
+            throw new RuntimeException('packager failed: '.self::formatPackagerError($result->errorOutput()));
         }
+    }
+
+    /**
+     * Extract shaka-packager's error/fatal lines ahead of its verbose `I... demuxer.cc` startup
+     * log: Video::trimReason() keeps the head of the message, so without this a multi-track failure
+     * filled the whole 1000-character budget with info lines and buried the actual E... cause.
+     */
+    public static function formatPackagerError(string $stderr): string
+    {
+        $lines = array_values(array_filter(
+            array_map('trim', explode("\n", $stderr)),
+            fn (string $line) => $line !== '',
+        ));
+
+        $errors = array_values(array_filter(
+            $lines,
+            fn (string $line) => (bool) preg_match('/^[EF]\d{4}\s/', $line),
+        ));
+
+        if ($errors !== []) {
+            return implode("\n", $errors);
+        }
+
+        return implode("\n", array_slice($lines, -15));
     }
 
     /**

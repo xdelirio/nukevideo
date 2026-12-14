@@ -204,8 +204,17 @@ class ChunkPlanner
         $lastPacket = 0.0;
 
         foreach (explode("\n", trim($probeOutput)) as $line) {
-            // Each line is "<pts_time>,<flags>", e.g. "12.345000,K__".
-            [$time, $flags] = array_pad(explode(',', $line), 2, '');
+            // Each line is "<pts_time>,<dts_time>,<flags>" (or the older "<pts_time>,<flags>"),
+            // e.g. "12.345000,12.303000,K__". VC-1 in Matroska leaves pts_time as N/A on every
+            // packet, so fall back to dts_time when pts_time is absent.
+            $parts = explode(',', $line);
+
+            if (count($parts) >= 3) {
+                [$pts, $dts, $flags] = $parts;
+                $time = ($pts !== '' && $pts !== 'N/A') ? $pts : $dts;
+            } else {
+                [$time, $flags] = array_pad($parts, 2, '');
+            }
 
             if ($time === '' || $time === 'N/A') {
                 continue;
